@@ -1,0 +1,49 @@
+[package]
+name = "marble_marcher"
+version = "2.0.0"
+edition = "2024"
+license = "GPL-2.0-only"
+
+[dependencies]
+# Janela, GPU (Vulkan + OpenGL no Linux) e UI
+winit = "0.30"
+wgpu = { version = "30.0", default-features = false, features = ["std", "wgsl", "vulkan", "gles"] }
+egui = "0.37"
+egui-wgpu = { version = "0.37", features = ["winit"] }
+egui-winit = "0.37"
+
+# Matemática, buffers GPU e imagem (somente PNG para economizar espaço)
+glam = { version = "0.34", features = ["bytemuck", "serde"] }
+bytemuck = { version = "1.25", features = ["derive"] }
+image = { version = "0.25", default-features = false, features = ["png"] }
+pollster = "0.4"
+
+# Áudio, controle/gamepad e serialização (fases, saves e config)
+kira = "0.12"
+gilrs = "0.11"
+serde = { version = "1.0", features = ["derive"] }
+ron = "0.12"
+
+# Logs leves
+log = "0.4"
+env_logger = "0.11"
+
+# No Windows, habilita também DX12 além de Vulkan e OpenGL
+[target.'cfg(windows)'.dependencies]
+wgpu = { version = "30.0", default-features = false, features = ["std", "wgsl", "vulkan", "dx12", "gles"] }
+
+[profile.dev]
+opt-level = 1
+debug = 0
+incremental = false
+
+[profile.dev.package."*"]
+opt-level = 2
+debug = 0
+
+[profile.release]
+opt-level = 3
+lto = "thin"
+codegen-units = 1
+panic = "abort"
+strip = true

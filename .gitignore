@@ -1,0 +1,7 @@
+/target/
+/dist/
+/dist_win/
+Cargo.lock
+*.bak
+*.swp
+.DS_Store
