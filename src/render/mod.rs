@@ -1,5 +1,7 @@
+mod gi;
 pub mod pipeline;
 pub mod uniforms;
+mod util;
 
 use crate::config::settings::GraphicsApi;
 use std::sync::Arc;
@@ -24,9 +26,16 @@ pub struct GpuContext {
 }
 
 impl GpuContext {
-    pub fn new(window: Arc<Window>, vsync: bool, preferred_api: GraphicsApi) -> Self {
+    pub fn new(
+        window: Arc<Window>,
+        vsync: bool,
+        preferred_api: GraphicsApi,
+    ) -> Result<Self, String> {
         let size = window.inner_size();
-        let (surface, adapter) = pick_surface_and_adapter(window, preferred_api);
+        let (surface, adapter) =
+            pick_surface_and_adapter(window, preferred_api).ok_or_else(|| {
+                "Nenhuma GPU compatível encontrada (Vulkan, DX12 ou OpenGL).".to_string()
+            })?;
 
         let info = adapter.get_info();
         let active_api = match info.backend {
@@ -54,7 +63,7 @@ impl GpuContext {
             memory_hints: MemoryHints::Performance,
             ..Default::default()
         }))
-        .expect("Falha ao abrir Device GPU");
+        .map_err(|e| format!("Falha ao abrir o dispositivo da GPU: {e}"))?;
 
         let caps = surface.get_capabilities(&adapter);
         let format = caps
@@ -78,7 +87,7 @@ impl GpuContext {
         };
         surface.configure(&device, &config);
 
-        Self {
+        Ok(Self {
             surface,
             device,
             queue,
@@ -87,7 +96,7 @@ impl GpuContext {
             gpu_name,
             backend_name,
             active_api,
-        }
+        })
     }
 
     pub fn format(&self) -> TextureFormat {
@@ -166,7 +175,7 @@ fn create_surface_and_adapter(
 fn pick_surface_and_adapter(
     window: Arc<Window>,
     preferred: GraphicsApi,
-) -> (Surface<'static>, Adapter) {
+) -> Option<(Surface<'static>, Adapter)> {
     let specific = match preferred {
         GraphicsApi::Vulkan => Some(Backends::VULKAN),
         GraphicsApi::OpenGl => Some(Backends::GL),
@@ -177,7 +186,7 @@ fn pick_surface_and_adapter(
 
     if let Some(backends) = specific {
         if let Some(res) = create_surface_and_adapter(window.clone(), backends) {
-            return res;
+            return Some(res);
         }
         log::warn!(
             "API {} indisponível nesta máquina, voltando para Auto.",
@@ -192,18 +201,16 @@ fn pick_surface_and_adapter(
 
     if let Some((surface, adapter)) = create_surface_and_adapter(window.clone(), auto_backends) {
         if adapter.get_info().device_type != DeviceType::Cpu {
-            return (surface, adapter);
+            return Some((surface, adapter));
         }
         drop(surface);
         if let Some(gl) = create_surface_and_adapter(window.clone(), Backends::GL) {
-            return gl;
+            return Some(gl);
         }
-        if let Some(res) = create_surface_and_adapter(window, auto_backends) {
-            return res;
-        }
+        return create_surface_and_adapter(window, auto_backends);
     }
 
-    panic!("Nenhuma GPU compatível encontrada");
+    None
 }
 
 fn pick_present_mode(modes: &[PresentMode], vsync: bool) -> PresentMode {

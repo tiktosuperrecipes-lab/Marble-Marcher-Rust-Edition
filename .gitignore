@@ -1,7 +1,7 @@
 /target/
 /dist/
 /dist_win/
-Cargo.lock
+*.zip
 *.bak
 *.swp
 .DS_Store

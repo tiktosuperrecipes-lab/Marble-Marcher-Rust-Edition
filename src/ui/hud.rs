@@ -29,13 +29,13 @@ pub fn draw_playing_hud(
     }
 
     // Seta de direção para a bandeira
-    if scene.cam_mode == CamMode::Marble && !scene.free_camera {
+    if scene.cam_mode == CamMode::Marble && !scene.cheats.free_camera {
         draw_goal_arrow(ui, ui_mgr, scene, screen.size(), scale);
     }
 
     // Barra de combustível do propulsor (quando ativado no Modo Custom)
     if scene.cam_mode == CamMode::Marble
-        && !scene.free_camera
+        && !scene.cheats.free_camera
         && settings.custom_marble_mode
         && settings.thruster_enabled
     {
@@ -43,15 +43,15 @@ pub fn draw_playing_hud(
     }
 
     // Contagem 3, 2, 1, GO! e Timer
-    if !scene.enable_cheats || scene.countdown_ticks().is_some_and(|t| t < 4 * 60) {
-        if let Some(t) = scene.countdown_ticks() {
-            draw_timer(painter, t, scene, settings, screen.width(), scale);
-        }
+    if (!scene.cheats.enabled || scene.countdown_ticks().is_some_and(|t| t < 4 * 60))
+        && let Some(t) = scene.countdown_ticks()
+    {
+        draw_timer(painter, t, scene, settings, screen.width(), scale);
     }
 
     // Tempo acumulado de fullrun
     let mut bottom_left_y = screen.height() - 12.0 * scale;
-    if !scene.enable_cheats && scene.is_fullrun && !scene.free_camera {
+    if !scene.cheats.enabled && scene.is_fullrun && !scene.cheats.free_camera {
         outlined_text(
             painter,
             Pos2::new(12.0 * scale, bottom_left_y),
@@ -64,7 +64,7 @@ pub fn draw_playing_hud(
     }
 
     // Indicador de Modo Custom ativo
-    if settings.custom_marble_mode && !scene.free_camera {
+    if settings.custom_marble_mode && !scene.cheats.free_camera {
         outlined_text(
             painter,
             Pos2::new(12.0 * scale, bottom_left_y),
@@ -77,7 +77,7 @@ pub fn draw_playing_hud(
     }
 
     // Cheats ativos
-    if scene.enable_cheats && !scene.free_camera {
+    if scene.cheats.enabled && !scene.cheats.free_camera {
         outlined_text(
             painter,
             Pos2::new(12.0 * scale, bottom_left_y),
@@ -110,7 +110,7 @@ pub fn draw_playing_hud(
     }
 
     // FPS no canto inferior direito
-    if settings.show_fps && !scene.free_camera {
+    if settings.show_fps && !scene.cheats.free_camera {
         let fps_int = fps.round() as i32;
         let col = if fps_int < 50 {
             Color32::from_rgb(255, 70, 70)
@@ -119,7 +119,10 @@ pub fn draw_playing_hud(
         };
         outlined_text(
             painter,
-            Pos2::new(screen.width() - 12.0 * scale, screen.height() - 10.0 * scale),
+            Pos2::new(
+                screen.width() - 12.0 * scale,
+                screen.height() - 10.0 * scale,
+            ),
             Align2::RIGHT_BOTTOM,
             &format!("{fps_int} fps"),
             FontId::monospace(20.0 * scale),
@@ -154,7 +157,7 @@ pub fn draw_end_screen(ui: &mut Ui, scene: &Scene, is_midpoint: bool) {
         Color32::WHITE,
     );
 
-    if scene.is_fullrun && !scene.enable_cheats {
+    if scene.is_fullrun && !scene.cheats.enabled {
         outlined_text(
             painter,
             Pos2::new(screen.width() * 0.5, screen.height() * 0.72),
@@ -179,15 +182,17 @@ fn draw_thruster_bar(
     let cy = screen_size.y - 34.0 * scale;
 
     let outer = Rect::from_center_size(Pos2::new(cx, cy), Vec2::new(w + 4.0, h + 4.0));
-    painter.rect_filled(outer, CornerRadius::same(4), Color32::from_rgba_unmultiplied(0, 0, 0, 180));
+    painter.rect_filled(
+        outer,
+        CornerRadius::same(4),
+        Color32::from_rgba_unmultiplied(0, 0, 0, 180),
+    );
 
     let fuel = scene.marble.thruster_fuel.clamp(0.0, 1.0);
     if fuel > 0.01 {
         let fill_w = w * fuel;
-        let fill_rect = Rect::from_min_size(
-            Pos2::new(cx - w * 0.5, cy - h * 0.5),
-            Vec2::new(fill_w, h),
-        );
+        let fill_rect =
+            Rect::from_min_size(Pos2::new(cx - w * 0.5, cy - h * 0.5), Vec2::new(fill_w, h));
         let col = if scene.marble.thruster_active {
             Color32::from_rgb(80, 235, 255)
         } else if fuel < 0.25 {
@@ -240,8 +245,9 @@ fn draw_timer(
         );
     } else {
         let score = t - 3 * 60;
-        let is_best =
-            scene.cam_mode == CamMode::Goal && !scene.enable_cheats && !settings.custom_marble_mode;
+        let is_best = scene.cam_mode == CamMode::Goal
+            && !scene.cheats.enabled
+            && !settings.custom_marble_mode;
         let col = if is_best {
             Color32::from_rgb(64, 255, 64)
         } else {
@@ -287,10 +293,26 @@ fn draw_goal_arrow(ui: &Ui, ui_mgr: &UiManager, scene: &Scene, screen_size: Vec2
     let tint = Color32::from_rgba_unmultiplied(255, 255, 255, alpha);
     let mut mesh = Mesh::with_texture(tex.id());
     mesh.vertices.extend_from_slice(&[
-        Vertex { pos: rotate(-half.x, -half.y), uv: Pos2::new(0.0, 0.0), color: tint },
-        Vertex { pos: rotate(half.x, -half.y), uv: Pos2::new(1.0, 0.0), color: tint },
-        Vertex { pos: rotate(half.x, half.y), uv: Pos2::new(1.0, 1.0), color: tint },
-        Vertex { pos: rotate(-half.x, half.y), uv: Pos2::new(0.0, 1.0), color: tint },
+        Vertex {
+            pos: rotate(-half.x, -half.y),
+            uv: Pos2::new(0.0, 0.0),
+            color: tint,
+        },
+        Vertex {
+            pos: rotate(half.x, -half.y),
+            uv: Pos2::new(1.0, 0.0),
+            color: tint,
+        },
+        Vertex {
+            pos: rotate(half.x, half.y),
+            uv: Pos2::new(1.0, 1.0),
+            color: tint,
+        },
+        Vertex {
+            pos: rotate(-half.x, half.y),
+            uv: Pos2::new(0.0, 1.0),
+            color: tint,
+        },
     ]);
     mesh.indices.extend_from_slice(&[0, 1, 2, 0, 2, 3]);
     ui.painter().add(Shape::mesh(mesh));

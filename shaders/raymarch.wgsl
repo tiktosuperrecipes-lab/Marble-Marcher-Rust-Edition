@@ -11,6 +11,10 @@ const VIGNETTE_STRENGTH: f32 = 0.5;
 
 @group(0) @binding(1) var out_tex: texture_storage_2d<rgba8unorm, write>;
 @group(0) @binding(2) var coarse_tex: texture_2d<f32>;
+// G-buffer do RTGI (só escrito com GI ligado): xyz = normal, w = distância (-1 = céu)
+@group(0) @binding(3) var gbuf_out: texture_storage_2d<rgba16float, write>;
+// rgb = albedo que recebe luz indireta (0 na bolinha), a = oclusão ambiente
+@group(0) @binding(4) var albedo_out: texture_storage_2d<rgba8unorm, write>;
 
 fn refraction(rd: vec3<f32>, n: vec3<f32>, p: f32) -> vec3<f32> {
     let dot_nd = dot(rd, n);
@@ -115,11 +119,18 @@ struct SceneHit {
     col: vec4<f32>,
     p: vec4<f32>,
     td: f32,
+    n: vec3<f32>,
+    albedo: vec4<f32>,
+    hit: bool,
 };
+
+fn sky_hit(col: vec3<f32>, p: vec4<f32>, td: f32) -> SceneHit {
+    return SceneHit(vec4<f32>(col, 0.0), p, td, vec3<f32>(0.0), vec4<f32>(0.0), false);
+}
 
 fn trace_primary(ro_v4: vec4<f32>, ray: vec4<f32>, td_start: f32, vignette: f32, fov_per_pixel: f32) -> SceneHit {
     if (td_start > MAX_DIST) {
-        return SceneHit(vec4<f32>(sky_color(ray.xyz, vignette), 0.0), ro_v4, MAX_DIST);
+        return sky_hit(sky_color(ray.xyz, vignette), ro_v4, MAX_DIST);
     }
 
     let mr = ray_march(ro_v4, ray, td_start, f32(u.quality_flags.y), fov_per_pixel);
@@ -129,7 +140,7 @@ fn trace_primary(ro_v4: vec4<f32>, ray: vec4<f32>, td_start: f32, vignette: f32,
 
     let min_dist = max(fov_per_pixel * td, MIN_DIST);
     if (d >= min_dist) {
-        return SceneHit(vec4<f32>(sky_color(ray.xyz, vignette), 0.0), p, td);
+        return sky_hit(sky_color(ray.xyz, vignette), p, td);
     }
 
     let n = calc_normal(p, min_dist * 0.5);
@@ -156,7 +167,7 @@ fn trace_primary(ro_v4: vec4<f32>, ray: vec4<f32>, td_start: f32, vignette: f32,
 
         var rgb = (base_rubber * LIGHT_COLOR * light_k + vec3<f32>(satin_spec) * LIGHT_COLOR) * ao;
         rgb += base_rubber * (0.14 + rim);
-        return SceneHit(vec4<f32>(rgb, 1.0), p, td);
+        return SceneHit(vec4<f32>(rgb, 1.0), p, td, n, vec4<f32>(0.0, 0.0, 0.0, ao), true);
     }
 
     let specular = pow(spec_dot, SPECULAR_HIGHLIGHT);
@@ -165,9 +176,12 @@ fn trace_primary(ro_v4: vec4<f32>, ray: vec4<f32>, td_start: f32, vignette: f32,
     k = min(k, SHADOW_DARKNESS * 0.5 * (dot(n, LIGHT_DIRECTION) - 1.0) + 1.0);
     k = max(k, 1.0 - SHADOW_DARKNESS);
     rgb += orig_col.xyz * LIGHT_COLOR * k;
-    rgb = rgb * ao + orig_col.xyz * 0.12;
+    // Com RTGI ligado, a luz ambiente constante é substituída pela luz indireta traçada (somada no blit)
+    let gi_on = u.gi_ctrl.x != 0u;
+    rgb = rgb * ao + orig_col.xyz * select(0.12, 0.0, gi_on);
 
-    return SceneHit(vec4<f32>(rgb, orig_col.w), p, td);
+    let gi_albedo = select(orig_col.xyz, vec3<f32>(0.0), orig_col.w > 0.5);
+    return SceneHit(vec4<f32>(rgb, orig_col.w), p, td, n, vec4<f32>(gi_albedo, ao), true);
 }
 
 fn trace_secondary(ro_v4: vec4<f32>, ray: vec4<f32>, vignette: f32, fov_per_pixel: f32) -> vec3<f32> {
@@ -307,6 +321,12 @@ fn main(@builtin(global_invocation_id) gid: vec3<u32>) {
                 }
             } else {
                 sample_col = col_r.xyz;
+            }
+
+            if (i == 0 && j == 0 && u.gi_ctrl.x != 0u) {
+                let pix = vec2<i32>(i32(px_u), i32(py_u));
+                textureStore(gbuf_out, pix, vec4<f32>(hit.n, select(-1.0, hit.td, hit.hit)));
+                textureStore(albedo_out, pix, hit.albedo);
             }
 
             let ghost = shade_ghost(ro, r, hit.td);

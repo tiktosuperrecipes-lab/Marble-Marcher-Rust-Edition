@@ -13,6 +13,9 @@ struct Uniforms {
     ghost_pos_rad: vec4<f32>,    // xyz = ghostPos,   w = ghostRad
     quality_flags: vec4<u32>,    // x = aa, y = max_marches, z = free_cam, w = thruster_active
     render_ctrl: vec4<u32>,      // x = checkerboard, y = parity, z = full_w, w = full_h
+    prev_cam_mat: mat4x4<f32>,   // câmera do frame anterior (reprojeção do RTGI)
+    gi_ctrl: vec4<u32>,          // x = nível RTGI (0 = off), y = frame_index, z = passos do raio, w = passos da sombra
+    gi_params: vec4<f32>,        // x = histórico máx., y = reset (1 = descarta histórico), z = cone, w = intensidade
 };
 
 @group(0) @binding(0) var<uniform> u: Uniforms;

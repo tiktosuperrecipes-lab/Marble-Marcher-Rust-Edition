@@ -1,48 +1,59 @@
 use super::GpuContext;
+use super::gi::GiPass;
 use super::uniforms::{BlitUniforms, RaymarchUniforms};
+use super::util::{
+    Tex, bgl_storage, bgl_texture, bgl_uniform, bind_group, compute_pipeline, create_tex, layout,
+    scaled_dims, uniform_buffer,
+};
 use egui::{ClippedPrimitive, TexturesDelta};
 use egui_wgpu::{Renderer as EguiRenderer, RendererOptions, ScreenDescriptor};
 use wgpu::{
-    AddressMode, BindGroup, BindGroupDescriptor, BindGroupEntry, BindGroupLayout,
-    BindGroupLayoutDescriptor, BindGroupLayoutEntry, BindingResource, BindingType, BlendState,
-    Buffer, BufferBindingType, BufferDescriptor, BufferUsages, Color, ColorTargetState,
-    ColorWrites, CommandEncoderDescriptor, ComputePassDescriptor, ComputePipeline,
-    ComputePipelineDescriptor, Device, Extent3d, FilterMode, FragmentState, LoadOp,
+    AddressMode, BindGroup, BindGroupLayout, BindGroupLayoutEntry, BindingResource, BindingType,
+    BlendState, Buffer, Color, ColorTargetState, ColorWrites, CommandEncoderDescriptor,
+    ComputePassDescriptor, ComputePipeline, Device, FilterMode, FragmentState, LoadOp,
     MipmapFilterMode, MultisampleState, Operations, PipelineCompilationOptions,
     PipelineLayoutDescriptor, PrimitiveState, RenderPassColorAttachment, RenderPassDescriptor,
     RenderPipeline, RenderPipelineDescriptor, Sampler, SamplerBindingType, SamplerDescriptor,
-    ShaderModuleDescriptor, ShaderSource, ShaderStages, StorageTextureAccess, StoreOp, Texture,
-    TextureDescriptor, TextureDimension, TextureFormat, TextureSampleType, TextureUsages,
-    TextureView, TextureViewDescriptor, TextureViewDimension, VertexState,
+    ShaderModuleDescriptor, ShaderSource, ShaderStages, StoreOp, TextureFormat,
+    TextureViewDescriptor, VertexState,
 };
+
+/// Layouts, buffers e sampler que não mudam com a resolução
+struct FixedResources {
+    coarse_bgl: BindGroupLayout,
+    compute_bgl: BindGroupLayout,
+    blit_bgl: BindGroupLayout,
+    uniform_buf: Buffer,
+    blit_uniform_buf: Buffer,
+    blit_sampler: Sampler,
+}
+
+/// Texturas e bind groups que dependem da resolução de render
+struct SizedTargets {
+    _coarse: Tex,
+    _ray: Tex,
+    coarse_bg: BindGroup,
+    compute_bg: BindGroup,
+    blit_bg: BindGroup,
+    coarse_w: u32,
+    coarse_h: u32,
+}
 
 pub struct RenderPipelineManager {
     coarse_pipeline: ComputePipeline,
-    coarse_bgl: BindGroupLayout,
-    coarse_bg: BindGroup,
-
     compute_pipeline: ComputePipeline,
-    compute_bgl: BindGroupLayout,
-    compute_bg: BindGroup,
-    uniform_buf: Buffer,
-
     blit_pipeline: RenderPipeline,
-    blit_bgl: BindGroupLayout,
-    blit_bg: BindGroup,
-    blit_uniform_buf: Buffer,
-    blit_sampler: Sampler,
+    res: FixedResources,
+    gi: GiPass,
+    targets: SizedTargets,
 
-    _coarse_tex: Texture,
-    coarse_view: TextureView,
-    _ray_tex: Texture,
-    ray_view: TextureView,
     pub render_width: u32,
     pub render_height: u32,
-    coarse_width: u32,
-    coarse_height: u32,
     last_scale: f32,
     frame_index: u32,
     frames_since_resize: u32,
+    prev_cam_mat: Option<[[f32; 4]; 4]>,
+    gi_was_on: bool,
 
     pub egui_renderer: EguiRenderer,
 }
@@ -50,215 +61,124 @@ pub struct RenderPipelineManager {
 impl RenderPipelineManager {
     pub fn new(gpu: &GpuContext, render_scale: f32) -> Self {
         let device = &gpu.device;
-
-        let uniform_buf = device.create_buffer(&BufferDescriptor {
-            label: Some("Raymarch Uniform Buffer"),
-            size: std::mem::size_of::<RaymarchUniforms>() as u64,
-            usage: BufferUsages::UNIFORM | BufferUsages::COPY_DST,
-            mapped_at_creation: false,
-        });
-        let blit_uniform_buf = device.create_buffer(&BufferDescriptor {
-            label: Some("Blit Uniform Buffer"),
-            size: std::mem::size_of::<BlitUniforms>() as u64,
-            usage: BufferUsages::UNIFORM | BufferUsages::COPY_DST,
-            mapped_at_creation: false,
-        });
-
         let (render_width, render_height) =
             scaled_dims(gpu.size.width, gpu.size.height, render_scale);
-        let (coarse_width, coarse_height) = (render_width.div_ceil(4), render_height.div_ceil(4));
+        let math = include_str!("../../shaders/fractal_math.wgsl");
+        let c = ShaderStages::COMPUTE;
+        let f = ShaderStages::FRAGMENT;
 
-        let (coarse_tex, coarse_view) = create_tex(
+        let res = FixedResources {
+            // 1) Pre-pass de profundidade 1/4 res
+            coarse_bgl: layout(
+                device,
+                "Coarse BGL",
+                &[bgl_uniform(0, c), bgl_storage(1, TextureFormat::R32Float)],
+            ),
+            // 2) Raymarch principal (+ G-buffer do RTGI)
+            compute_bgl: layout(
+                device,
+                "Compute BGL",
+                &[
+                    bgl_uniform(0, c),
+                    bgl_storage(1, TextureFormat::Rgba8Unorm),
+                    bgl_texture(2, c, false),
+                    bgl_storage(3, TextureFormat::Rgba16Float),
+                    bgl_storage(4, TextureFormat::Rgba8Unorm),
+                ],
+            ),
+            // 3) Blit / Xadrez / composição do RTGI + egui
+            blit_bgl: layout(
+                device,
+                "Blit BGL",
+                &[
+                    bgl_texture(0, f, true),
+                    BindGroupLayoutEntry {
+                        binding: 1,
+                        visibility: f,
+                        ty: BindingType::Sampler(SamplerBindingType::Filtering),
+                        count: None,
+                    },
+                    bgl_uniform(2, f),
+                    bgl_texture(3, f, false),
+                    bgl_texture(4, f, false),
+                    bgl_texture(5, f, false),
+                ],
+            ),
+            uniform_buf: uniform_buffer(
+                device,
+                "Raymarch Uniform Buffer",
+                size_of::<RaymarchUniforms>(),
+            ),
+            blit_uniform_buf: uniform_buffer(
+                device,
+                "Blit Uniform Buffer",
+                size_of::<BlitUniforms>(),
+            ),
+            blit_sampler: device.create_sampler(&SamplerDescriptor {
+                label: Some("Blit Linear Sampler"),
+                address_mode_u: AddressMode::ClampToEdge,
+                address_mode_v: AddressMode::ClampToEdge,
+                mag_filter: FilterMode::Linear,
+                min_filter: FilterMode::Linear,
+                mipmap_filter: MipmapFilterMode::Nearest,
+                ..Default::default()
+            }),
+        };
+
+        let coarse_pipeline = compute_pipeline(
             device,
             "Coarse Depth",
-            coarse_width,
-            coarse_height,
-            TextureFormat::R32Float,
+            &format!(
+                "{math}\n{}",
+                include_str!("../../shaders/coarse_depth.wgsl")
+            ),
+            &res.coarse_bgl,
         );
-        let (ray_tex, ray_view) = create_tex(
+        let compute_pipeline = compute_pipeline(
             device,
-            "Raymarch Output",
-            render_width,
-            render_height,
-            TextureFormat::Rgba8Unorm,
+            "Raymarch Compute",
+            &format!("{math}\n{}", include_str!("../../shaders/raymarch.wgsl")),
+            &res.compute_bgl,
         );
+        let blit_pipeline = create_blit_pipeline(device, &res.blit_bgl, gpu.format());
 
-        // 1) Pre-pass de profundidade 1/4 res
-        let coarse_src = concat!(
-            include_str!("../../shaders/fractal_math.wgsl"),
-            "\n",
-            include_str!("../../shaders/coarse_depth.wgsl")
-        );
-        let coarse_module = device.create_shader_module(ShaderModuleDescriptor {
-            label: Some("Coarse Depth Shader"),
-            source: ShaderSource::Wgsl(coarse_src.into()),
-        });
-        let coarse_bgl = device.create_bind_group_layout(&BindGroupLayoutDescriptor {
-            label: Some("Coarse BGL"),
-            entries: &[
-                bgl_uniform(0, ShaderStages::COMPUTE),
-                bgl_storage(1, TextureFormat::R32Float),
-            ],
-        });
-        let coarse_bg = make_coarse_bg(device, &coarse_bgl, &uniform_buf, &coarse_view);
-        let coarse_layout = device.create_pipeline_layout(&PipelineLayoutDescriptor {
-            label: Some("Coarse Layout"),
-            bind_group_layouts: &[Some(&coarse_bgl)],
-            immediate_size: 0,
-        });
-        let coarse_pipeline = device.create_compute_pipeline(&ComputePipelineDescriptor {
-            label: Some("Coarse Pipeline"),
-            layout: Some(&coarse_layout),
-            module: &coarse_module,
-            entry_point: Some("main"),
-            compilation_options: PipelineCompilationOptions::default(),
-            cache: None,
-        });
-
-        // 2) Raymarch principal
-        let raymarch_src = concat!(
-            include_str!("../../shaders/fractal_math.wgsl"),
-            "\n",
-            include_str!("../../shaders/raymarch.wgsl")
-        );
-        let compute_module = device.create_shader_module(ShaderModuleDescriptor {
-            label: Some("Raymarch Compute Shader"),
-            source: ShaderSource::Wgsl(raymarch_src.into()),
-        });
-        let compute_bgl = device.create_bind_group_layout(&BindGroupLayoutDescriptor {
-            label: Some("Compute BGL"),
-            entries: &[
-                bgl_uniform(0, ShaderStages::COMPUTE),
-                bgl_storage(1, TextureFormat::Rgba8Unorm),
-                bgl_texture(2, ShaderStages::COMPUTE, false),
-            ],
-        });
-        let compute_bg = make_compute_bg(device, &compute_bgl, &uniform_buf, &ray_view, &coarse_view);
-        let compute_layout = device.create_pipeline_layout(&PipelineLayoutDescriptor {
-            label: Some("Compute Layout"),
-            bind_group_layouts: &[Some(&compute_bgl)],
-            immediate_size: 0,
-        });
-        let compute_pipeline = device.create_compute_pipeline(&ComputePipelineDescriptor {
-            label: Some("Raymarch Compute Pipeline"),
-            layout: Some(&compute_layout),
-            module: &compute_module,
-            entry_point: Some("main"),
-            compilation_options: PipelineCompilationOptions::default(),
-            cache: None,
-        });
-
-        // 3) Blit / Checkerboard + egui
-        let blit_module = device.create_shader_module(ShaderModuleDescriptor {
-            label: Some("Post Blit Shader"),
-            source: ShaderSource::Wgsl(include_str!("../../shaders/post_blit.wgsl").into()),
-        });
-        let blit_sampler = device.create_sampler(&SamplerDescriptor {
-            label: Some("Blit Linear Sampler"),
-            address_mode_u: AddressMode::ClampToEdge,
-            address_mode_v: AddressMode::ClampToEdge,
-            mag_filter: FilterMode::Linear,
-            min_filter: FilterMode::Linear,
-            mipmap_filter: MipmapFilterMode::Nearest,
-            ..Default::default()
-        });
-        let blit_bgl = device.create_bind_group_layout(&BindGroupLayoutDescriptor {
-            label: Some("Blit BGL"),
-            entries: &[
-                bgl_texture(0, ShaderStages::FRAGMENT, true),
-                BindGroupLayoutEntry {
-                    binding: 1,
-                    visibility: ShaderStages::FRAGMENT,
-                    ty: BindingType::Sampler(SamplerBindingType::Filtering),
-                    count: None,
-                },
-                bgl_uniform(2, ShaderStages::FRAGMENT),
-            ],
-        });
-        let blit_bg = make_blit_bg(device, &blit_bgl, &ray_view, &blit_sampler, &blit_uniform_buf);
-        let blit_layout = device.create_pipeline_layout(&PipelineLayoutDescriptor {
-            label: Some("Blit Layout"),
-            bind_group_layouts: &[Some(&blit_bgl)],
-            immediate_size: 0,
-        });
-        let blit_pipeline = device.create_render_pipeline(&RenderPipelineDescriptor {
-            label: Some("Post Blit Pipeline"),
-            layout: Some(&blit_layout),
-            vertex: VertexState {
-                module: &blit_module,
-                entry_point: Some("vs_main"),
-                buffers: &[],
-                compilation_options: PipelineCompilationOptions::default(),
-            },
-            fragment: Some(FragmentState {
-                module: &blit_module,
-                entry_point: Some("fs_main"),
-                targets: &[Some(ColorTargetState {
-                    format: gpu.format(),
-                    blend: Some(BlendState::REPLACE),
-                    write_mask: ColorWrites::ALL,
-                })],
-                compilation_options: PipelineCompilationOptions::default(),
-            }),
-            primitive: PrimitiveState::default(),
-            depth_stencil: None,
-            multisample: MultisampleState::default(),
-            multiview_mask: None,
-            cache: None,
-        });
-
+        let gi = GiPass::new(device, &res.uniform_buf, render_width, render_height);
+        let targets = res.build_targets(device, &gi, render_width, render_height);
         let egui_renderer = EguiRenderer::new(device, gpu.format(), RendererOptions::default());
 
         Self {
             coarse_pipeline,
-            coarse_bgl,
-            coarse_bg,
             compute_pipeline,
-            compute_bgl,
-            compute_bg,
-            uniform_buf,
             blit_pipeline,
-            blit_bgl,
-            blit_bg,
-            blit_uniform_buf,
-            blit_sampler,
-            _coarse_tex: coarse_tex,
-            coarse_view,
-            _ray_tex: ray_tex,
-            ray_view,
+            res,
+            gi,
+            targets,
             render_width,
             render_height,
-            coarse_width,
-            coarse_height,
             last_scale: render_scale,
             frame_index: 0,
             frames_since_resize: 0,
+            prev_cam_mat: None,
+            gi_was_on: false,
             egui_renderer,
         }
     }
 
     pub fn ensure_render_target(&mut self, gpu: &GpuContext, render_scale: f32) {
         let (w, h) = scaled_dims(gpu.size.width, gpu.size.height, render_scale);
-        if w == self.render_width && h == self.render_height && (render_scale - self.last_scale).abs() < 1e-4 {
+        if w == self.render_width
+            && h == self.render_height
+            && (render_scale - self.last_scale).abs() < 1e-4
+        {
             return;
         }
         self.render_width = w;
         self.render_height = h;
-        self.coarse_width = w.div_ceil(4);
-        self.coarse_height = h.div_ceil(4);
         self.last_scale = render_scale;
         self.frames_since_resize = 0;
 
-        let (ctex, cview) = create_tex(&gpu.device, "Coarse Depth", self.coarse_width, self.coarse_height, TextureFormat::R32Float);
-        let (rtex, rview) = create_tex(&gpu.device, "Raymarch Output", w, h, TextureFormat::Rgba8Unorm);
-        self._coarse_tex = ctex;
-        self.coarse_view = cview;
-        self._ray_tex = rtex;
-        self.ray_view = rview;
-
-        self.coarse_bg = make_coarse_bg(&gpu.device, &self.coarse_bgl, &self.uniform_buf, &self.coarse_view);
-        self.compute_bg = make_compute_bg(&gpu.device, &self.compute_bgl, &self.uniform_buf, &self.ray_view, &self.coarse_view);
-        self.blit_bg = make_blit_bg(&gpu.device, &self.blit_bgl, &self.ray_view, &self.blit_sampler, &self.blit_uniform_buf);
+        self.gi.resize(&gpu.device, &self.res.uniform_buf, w, h);
+        self.targets = self.res.build_targets(&gpu.device, &self.gi, w, h);
     }
 
     pub fn render_frame(
@@ -269,51 +189,70 @@ impl RenderPipelineManager {
         paint_jobs: &[ClippedPrimitive],
         screen_descriptor: &ScreenDescriptor,
     ) {
-        let Some(frame) = gpu.acquire_frame() else { return };
+        let Some(frame) = gpu.acquire_frame() else {
+            return;
+        };
         let frame_view = frame.texture.create_view(&TextureViewDescriptor::default());
 
         // Nos 2 primeiros frames pós-resize, renderiza cheio para popular o buffer do Xadrez
         let want_checker = uniforms.render_ctrl[0] != 0 && self.frames_since_resize >= 2;
         let parity = self.frame_index & 1;
+        let gi_level = uniforms.gi_ctrl[0];
+        let gi_on = gi_level > 0;
 
         let mut u = *uniforms;
-        u.render_ctrl = [u32::from(want_checker), parity, self.render_width, self.render_height];
+        u.render_ctrl = [
+            u32::from(want_checker),
+            parity,
+            self.render_width,
+            self.render_height,
+        ];
+        // Histórico do RTGI é descartado ao ligar o GI ou após resize
+        let reset = !self.gi_was_on || self.frames_since_resize == 0 || self.prev_cam_mat.is_none();
+        u.prev_cam_mat = self.prev_cam_mat.unwrap_or(u.cam_mat);
+        u.gi_ctrl[1] = self.frame_index;
+        u.gi_params[1] = if reset { 1.0 } else { 0.0 };
+        self.prev_cam_mat = Some(u.cam_mat);
+        self.gi_was_on = gi_on;
+
         let blit_u = BlitUniforms {
             checkerboard: u32::from(want_checker),
             frame_parity: parity,
-            _pad: [0; 2],
+            gi_enabled: u32::from(gi_on),
+            _pad: 0,
+            gi_scale: [u.gi_params[3] * u.frac_col_exp[3], 0.0, 0.0, 0.0],
         };
 
-        gpu.queue.write_buffer(&self.uniform_buf, 0, bytemuck::bytes_of(&u));
-        gpu.queue.write_buffer(&self.blit_uniform_buf, 0, bytemuck::bytes_of(&blit_u));
+        gpu.queue
+            .write_buffer(&self.res.uniform_buf, 0, bytemuck::bytes_of(&u));
+        gpu.queue
+            .write_buffer(&self.res.blit_uniform_buf, 0, bytemuck::bytes_of(&blit_u));
 
         for (id, deltas) in &textures_delta.set {
             for delta in deltas {
-                self.egui_renderer.update_texture(&gpu.device, &gpu.queue, *id, delta);
+                self.egui_renderer
+                    .update_texture(&gpu.device, &gpu.queue, *id, delta);
             }
         }
 
-        let mut encoder = gpu.device.create_command_encoder(&CommandEncoderDescriptor {
-            label: Some("Main Frame Encoder"),
-        });
+        let mut encoder = gpu
+            .device
+            .create_command_encoder(&CommandEncoderDescriptor {
+                label: Some("Main Frame Encoder"),
+            });
 
         {
+            let t = &self.targets;
             let mut cpass = encoder.begin_compute_pass(&ComputePassDescriptor {
-                label: Some("Coarse Depth Pass"),
+                label: Some("Coarse + Raymarch Pass"),
                 timestamp_writes: None,
             });
             cpass.set_pipeline(&self.coarse_pipeline);
-            cpass.set_bind_group(0, &self.coarse_bg, &[]);
-            cpass.dispatch_workgroups(self.coarse_width.div_ceil(8), self.coarse_height.div_ceil(8), 1);
-        }
+            cpass.set_bind_group(0, &t.coarse_bg, &[]);
+            cpass.dispatch_workgroups(t.coarse_w.div_ceil(8), t.coarse_h.div_ceil(8), 1);
 
-        {
-            let mut cpass = encoder.begin_compute_pass(&ComputePassDescriptor {
-                label: Some("Raymarch Compute Pass"),
-                timestamp_writes: None,
-            });
             cpass.set_pipeline(&self.compute_pipeline);
-            cpass.set_bind_group(0, &self.compute_bg, &[]);
+            cpass.set_bind_group(0, &t.compute_bg, &[]);
             let wg_x = if want_checker {
                 self.render_width.div_ceil(2).div_ceil(8)
             } else {
@@ -322,7 +261,17 @@ impl RenderPipelineManager {
             cpass.dispatch_workgroups(wg_x, self.render_height.div_ceil(8), 1);
         }
 
-        self.egui_renderer.update_buffers(&gpu.device, &gpu.queue, &mut encoder, paint_jobs, screen_descriptor);
+        if gi_on {
+            self.gi.encode(&mut encoder, parity as usize, gi_level);
+        }
+
+        self.egui_renderer.update_buffers(
+            &gpu.device,
+            &gpu.queue,
+            &mut encoder,
+            paint_jobs,
+            screen_descriptor,
+        );
 
         {
             let rpass = encoder.begin_render_pass(&RenderPassDescriptor {
@@ -331,7 +280,10 @@ impl RenderPipelineManager {
                     view: &frame_view,
                     resolve_target: None,
                     depth_slice: None,
-                    ops: Operations { load: LoadOp::Clear(Color::BLACK), store: StoreOp::Store },
+                    ops: Operations {
+                        load: LoadOp::Clear(Color::BLACK),
+                        store: StoreOp::Store,
+                    },
                 })],
                 depth_stencil_attachment: None,
                 timestamp_writes: None,
@@ -340,9 +292,10 @@ impl RenderPipelineManager {
             });
             let mut rpass = rpass.forget_lifetime();
             rpass.set_pipeline(&self.blit_pipeline);
-            rpass.set_bind_group(0, &self.blit_bg, &[]);
+            rpass.set_bind_group(0, &self.targets.blit_bg, &[]);
             rpass.draw(0..3, 0..1);
-            self.egui_renderer.render(&mut rpass, paint_jobs, screen_descriptor);
+            self.egui_renderer
+                .render(&mut rpass, paint_jobs, screen_descriptor);
         }
 
         gpu.queue.submit(std::iter::once(encoder.finish()));
@@ -357,99 +310,101 @@ impl RenderPipelineManager {
     }
 }
 
-fn scaled_dims(w: u32, h: u32, scale: f32) -> (u32, u32) {
-    let s = scale.clamp(0.25, 2.0);
-    (
-        ((w.max(1) as f32) * s).round().max(64.0) as u32,
-        ((h.max(1) as f32) * s).round().max(36.0) as u32,
-    )
-}
+impl FixedResources {
+    fn build_targets(&self, device: &Device, gi: &GiPass, w: u32, h: u32) -> SizedTargets {
+        let (coarse_w, coarse_h) = (w.div_ceil(4), h.div_ceil(4));
+        let coarse = create_tex(
+            device,
+            "Coarse Depth",
+            coarse_w,
+            coarse_h,
+            TextureFormat::R32Float,
+        );
+        let ray = create_tex(device, "Raymarch Output", w, h, TextureFormat::Rgba8Unorm);
+        let ubuf = || self.uniform_buf.as_entire_binding();
+        let tv = BindingResource::TextureView;
 
-fn bgl_uniform(binding: u32, visibility: ShaderStages) -> BindGroupLayoutEntry {
-    BindGroupLayoutEntry {
-        binding,
-        visibility,
-        ty: BindingType::Buffer {
-            ty: BufferBindingType::Uniform,
-            has_dynamic_offset: false,
-            min_binding_size: None,
-        },
-        count: None,
+        let coarse_bg = bind_group(
+            device,
+            "Coarse BG",
+            &self.coarse_bgl,
+            &[ubuf(), tv(&coarse.view)],
+        );
+        let compute_bg = bind_group(
+            device,
+            "Compute BG",
+            &self.compute_bgl,
+            &[
+                ubuf(),
+                tv(&ray.view),
+                tv(&coarse.view),
+                tv(gi.gbuf_view()),
+                tv(gi.albedo_view()),
+            ],
+        );
+        let blit_bg = bind_group(
+            device,
+            "Blit BG",
+            &self.blit_bgl,
+            &[
+                tv(&ray.view),
+                BindingResource::Sampler(&self.blit_sampler),
+                self.blit_uniform_buf.as_entire_binding(),
+                tv(gi.out_view()),
+                tv(gi.albedo_view()),
+                tv(gi.gbuf_view()),
+            ],
+        );
+
+        SizedTargets {
+            _coarse: coarse,
+            _ray: ray,
+            coarse_bg,
+            compute_bg,
+            blit_bg,
+            coarse_w,
+            coarse_h,
+        }
     }
 }
 
-fn bgl_storage(binding: u32, format: TextureFormat) -> BindGroupLayoutEntry {
-    BindGroupLayoutEntry {
-        binding,
-        visibility: ShaderStages::COMPUTE,
-        ty: BindingType::StorageTexture {
-            access: StorageTextureAccess::WriteOnly,
-            format,
-            view_dimension: TextureViewDimension::D2,
-        },
-        count: None,
-    }
-}
-
-fn bgl_texture(binding: u32, visibility: ShaderStages, filterable: bool) -> BindGroupLayoutEntry {
-    BindGroupLayoutEntry {
-        binding,
-        visibility,
-        ty: BindingType::Texture {
-            sample_type: TextureSampleType::Float { filterable },
-            view_dimension: TextureViewDimension::D2,
-            multisampled: false,
-        },
-        count: None,
-    }
-}
-
-fn create_tex(device: &Device, label: &str, width: u32, height: u32, format: TextureFormat) -> (Texture, TextureView) {
-    let tex = device.create_texture(&TextureDescriptor {
-        label: Some(label),
-        size: Extent3d { width, height, depth_or_array_layers: 1 },
-        mip_level_count: 1,
-        sample_count: 1,
-        dimension: TextureDimension::D2,
-        format,
-        usage: TextureUsages::STORAGE_BINDING | TextureUsages::TEXTURE_BINDING,
-        view_formats: &[],
+fn create_blit_pipeline(
+    device: &Device,
+    bgl: &BindGroupLayout,
+    format: TextureFormat,
+) -> RenderPipeline {
+    let module = device.create_shader_module(ShaderModuleDescriptor {
+        label: Some("Post Blit Shader"),
+        source: ShaderSource::Wgsl(include_str!("../../shaders/post_blit.wgsl").into()),
     });
-    let view = tex.create_view(&TextureViewDescriptor::default());
-    (tex, view)
-}
-
-fn make_coarse_bg(device: &Device, layout: &BindGroupLayout, buf: &Buffer, view: &TextureView) -> BindGroup {
-    device.create_bind_group(&BindGroupDescriptor {
-        label: Some("Coarse BG"),
-        layout,
-        entries: &[
-            BindGroupEntry { binding: 0, resource: buf.as_entire_binding() },
-            BindGroupEntry { binding: 1, resource: BindingResource::TextureView(view) },
-        ],
-    })
-}
-
-fn make_compute_bg(device: &Device, layout: &BindGroupLayout, buf: &Buffer, out_view: &TextureView, coarse_view: &TextureView) -> BindGroup {
-    device.create_bind_group(&BindGroupDescriptor {
-        label: Some("Compute BG"),
-        layout,
-        entries: &[
-            BindGroupEntry { binding: 0, resource: buf.as_entire_binding() },
-            BindGroupEntry { binding: 1, resource: BindingResource::TextureView(out_view) },
-            BindGroupEntry { binding: 2, resource: BindingResource::TextureView(coarse_view) },
-        ],
-    })
-}
-
-fn make_blit_bg(device: &Device, layout: &BindGroupLayout, view: &TextureView, sampler: &Sampler, buf: &Buffer) -> BindGroup {
-    device.create_bind_group(&BindGroupDescriptor {
-        label: Some("Blit BG"),
-        layout,
-        entries: &[
-            BindGroupEntry { binding: 0, resource: BindingResource::TextureView(view) },
-            BindGroupEntry { binding: 1, resource: BindingResource::Sampler(sampler) },
-            BindGroupEntry { binding: 2, resource: buf.as_entire_binding() },
-        ],
+    let pl = device.create_pipeline_layout(&PipelineLayoutDescriptor {
+        label: Some("Blit Layout"),
+        bind_group_layouts: &[Some(bgl)],
+        immediate_size: 0,
+    });
+    device.create_render_pipeline(&RenderPipelineDescriptor {
+        label: Some("Post Blit Pipeline"),
+        layout: Some(&pl),
+        vertex: VertexState {
+            module: &module,
+            entry_point: Some("vs_main"),
+            buffers: &[],
+            compilation_options: PipelineCompilationOptions::default(),
+        },
+        fragment: Some(FragmentState {
+            module: &module,
+            entry_point: Some("fs_main"),
+            targets: &[Some(ColorTargetState {
+                format,
+                blend: Some(BlendState::REPLACE),
+                write_mask: ColorWrites::ALL,
+            })],
+            compilation_options: PipelineCompilationOptions::default(),
+        }),
+        primitive: PrimitiveState::default(),
+        depth_stencil: None,
+        multisample: MultisampleState::default(),
+        multiview_mask: None,
+        cache: None,
     })
 }

@@ -46,6 +46,15 @@ pub struct PhysicsResult {
     pub jumped: bool,
 }
 
+/// Comandos do jogador para um tick de física
+#[derive(Debug, Clone, Copy, Default)]
+pub struct MarbleInput {
+    pub move_input: Vec2,
+    pub jump_pressed: bool,
+    pub jump_held: bool,
+    pub thruster_held: bool,
+}
+
 pub struct PhysicsConfig {
     pub planet: bool,
     pub gravity_mode: u8,
@@ -66,15 +75,12 @@ pub fn step_marble_physics(
     frac_params: &FractalParams,
     marble_mat: &Mat3,
     cam_look_x: f32,
-    move_input: Vec2,
-    jump_pressed: bool,
-    jump_held: bool,
-    thruster_held: bool,
+    input: &MarbleInput,
     cfg: &PhysicsConfig,
 ) -> PhysicsResult {
     let mut result = PhysicsResult::default();
 
-    let mut dir = move_input;
+    let mut dir = input.move_input;
     let mag2 = dir.length_squared();
     if mag2 > 1.0 {
         dir /= mag2.sqrt();
@@ -90,12 +96,12 @@ pub fn step_marble_physics(
         Vec3::Y
     };
 
-    let falling_with_space = jump_held
+    let falling_with_space = input.jump_held
         && !body.on_ground
         && body.jump_cooldown == 0
         && body.vel.dot(local_up) < -0.015 * body.rad;
     let wants_thrust =
-        cfg.custom_mode && cfg.thruster_enabled && (thruster_held || falling_with_space);
+        cfg.custom_mode && cfg.thruster_enabled && (input.thruster_held || falling_with_space);
     let has_fuel = cfg.thruster_infinite || body.thruster_fuel > 0.001;
     let thrusting = wants_thrust && has_fuel;
     body.thruster_active = thrusting;
@@ -173,7 +179,7 @@ pub fn step_marble_physics(
     if cfg.custom_mode
         && cfg.can_jump
         && body.coyote_ticks > 0
-        && jump_pressed
+        && input.jump_pressed
         && body.jump_cooldown == 0
     {
         let up = marble_mat.y_axis;
@@ -183,7 +189,11 @@ pub fn step_marble_physics(
         result.jumped = true;
     }
 
-    let torque = if cfg.custom_mode { cfg.marble_torque } else { 1.0 };
+    let torque = if cfg.custom_mode {
+        cfg.marble_torque
+    } else {
+        1.0
+    };
     let grip_mul = match cfg.marble_type {
         MarbleType::Glass => 1.0,
         MarbleType::Rubber => 1.15,

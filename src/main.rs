@@ -3,10 +3,13 @@
 mod app;
 mod audio;
 mod config;
+mod fatal;
 mod game;
 mod input;
 mod math;
 mod render;
+#[cfg(test)]
+mod tests;
 mod ui;
 
 use app::App;

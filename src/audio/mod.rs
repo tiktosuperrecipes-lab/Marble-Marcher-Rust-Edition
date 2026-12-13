@@ -143,7 +143,9 @@ impl AudioEngine {
 
     fn play_sfx(&mut self, data: Option<StaticSoundData>, gain: f32) {
         let Some(sound) = data else { return };
-        let Some(track) = self.sfx_track.as_mut() else { return };
+        let Some(track) = self.sfx_track.as_mut() else {
+            return;
+        };
         let configured = if gain < 0.999 {
             sound.volume(linear_to_db(gain))
         } else {

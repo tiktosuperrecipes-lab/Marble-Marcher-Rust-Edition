@@ -1,6 +1,7 @@
 pub mod editor;
 pub mod hud;
 pub mod menus;
+pub mod settings_menu;
 
 use crate::config::asset_path;
 use egui::{
@@ -117,13 +118,7 @@ pub fn outlined_text(
     let outline = Color32::from_rgba_unmultiplied(0, 0, 0, alpha);
     for dx in [-2.0_f32, 2.0] {
         for dy in [-2.0_f32, 2.0] {
-            painter.text(
-                pos + Vec2::new(dx, dy),
-                align,
-                text,
-                font.clone(),
-                outline,
-            );
+            painter.text(pos + Vec2::new(dx, dy), align, text, font.clone(), outline);
         }
     }
     painter.text(pos, align, text, font, color);
@@ -179,9 +174,10 @@ fn install_fonts(ctx: &Context) {
     }
 
     if let Ok(bytes) = std::fs::read(asset_path("Inconsolata-Bold.ttf")) {
-        fonts
-            .font_data
-            .insert("inconsolata".to_owned(), Arc::new(FontData::from_owned(bytes)));
+        fonts.font_data.insert(
+            "inconsolata".to_owned(),
+            Arc::new(FontData::from_owned(bytes)),
+        );
         if let Some(fam) = fonts.families.get_mut(&FontFamily::Monospace) {
             fam.insert(0, "inconsolata".to_owned());
         }

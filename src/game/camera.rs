@@ -72,7 +72,10 @@ impl CameraRig {
     pub fn align_planet_basis(&mut self, planet: bool, marble_pos: Vec3) {
         if planet {
             let y = marble_pos.try_normalize().unwrap_or(Vec3::Y);
-            let z = -y.cross(self.marble_mat.x_axis).try_normalize().unwrap_or(Vec3::Z);
+            let z = -y
+                .cross(self.marble_mat.x_axis)
+                .try_normalize()
+                .unwrap_or(Vec3::Z);
             let x = -z.cross(y).try_normalize().unwrap_or(Vec3::X);
             self.marble_mat = Mat3::from_cols(x, y, z);
         } else {
@@ -156,17 +159,17 @@ impl CameraRig {
         self.look_y = self.look_y_smooth;
     }
 
+    /// `delta`: x = giro horizontal, y = giro vertical, z = zoom
     pub fn update_follow(
         &mut self,
-        dx: f32,
-        dy: f32,
-        dz: f32,
+        delta: Vec3,
         marble_pos: Vec3,
         marble_rad: f32,
         planet: bool,
         free_camera: bool,
         allow_zoom: bool,
     ) {
+        let (dx, dy, dz) = (delta.x, delta.y, delta.z);
         if allow_zoom {
             self.dist = (self.dist * 2.0_f32.powf(-dz)).clamp(5.0, 30.0);
         }

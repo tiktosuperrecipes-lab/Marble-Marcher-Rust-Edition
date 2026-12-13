@@ -4,9 +4,14 @@ set -euo pipefail
 OUT="dist"
 mkdir -p "$OUT/assets"
 
-echo ">>> [1/2] Compilando para Linux (Ryzen 5 5500 / Vulkan)..."
-# (Se quiser mandar o binário Linux para outros PCs além do seu, tire o RUSTFLAGS="-C target-cpu=znver3")
-RUSTFLAGS="-C target-cpu=znver3" cargo build --release
+# Por padrão gera um binário portátil. Use NATIVE=1 ./build.sh para otimizar só para esta CPU.
+LINUX_RUSTFLAGS=""
+if [[ "${NATIVE:-0}" == "1" ]]; then
+  LINUX_RUSTFLAGS="-C target-cpu=native"
+fi
+
+echo ">>> [1/2] Compilando para Linux (Vulkan)${LINUX_RUSTFLAGS:+ [CPU nativa]}..."
+RUSTFLAGS="$LINUX_RUSTFLAGS" cargo build --release
 
 echo ">>> [2/2] Compilando para Windows (.exe)..."
 CARGO_TARGET_X86_64_PC_WINDOWS_GNU_LINKER=x86_64-w64-mingw32-gcc \

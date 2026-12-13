@@ -39,6 +39,39 @@ impl MarbleType {
     }
 }
 
+/// Qualidade do RTGI (iluminação global por raios traçados no fractal)
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, Default)]
+pub enum GiQuality {
+    Off,
+    Low,
+    #[default]
+    Medium,
+    High,
+}
+
+impl GiQuality {
+    pub const ALL: [Self; 4] = [Self::Off, Self::Low, Self::Medium, Self::High];
+
+    pub fn label(self) -> &'static str {
+        match self {
+            Self::Off => "Off",
+            Self::Low => "Baixo",
+            Self::Medium => "Médio",
+            Self::High => "Alto",
+        }
+    }
+
+    /// 0 = desligado; também é o número de iterações do filtro à-trous
+    pub fn level(self) -> u32 {
+        match self {
+            Self::Off => 0,
+            Self::Low => 1,
+            Self::Medium => 2,
+            Self::High => 3,
+        }
+    }
+}
+
 #[derive(Debug, Clone, Serialize, Deserialize)]
 #[serde(default)]
 pub struct Settings {
@@ -61,6 +94,8 @@ pub struct Settings {
     pub max_marches: u32,
     pub checkerboard_mode: bool,
     pub show_fps: bool,
+    pub gi_quality: GiQuality,
+    pub gi_strength: f32,
 
     // Extras gerais
     pub enable_ghost: bool,
@@ -93,6 +128,8 @@ impl Default for Settings {
             max_marches: 1000,
             checkerboard_mode: false,
             show_fps: true,
+            gi_quality: GiQuality::Medium,
+            gi_strength: 1.0,
             enable_ghost: true,
             marble_type: MarbleType::Glass,
             custom_marble_mode: false,
@@ -114,8 +151,8 @@ impl Settings {
     pub fn load() -> Self {
         let path = Self::file_path();
         match fs::read_to_string(&path) {
-            Ok(content) => match ron::from_str(&content) {
-                Ok(s) => s,
+            Ok(content) => match ron::from_str::<Self>(&content) {
+                Ok(s) => s.sanitized(),
                 Err(e) => {
                     log::warn!("Falha ao ler settings.ron ({e}), usando padrão.");
                     Self::default()
@@ -123,6 +160,25 @@ impl Settings {
             },
             Err(_) => Self::default(),
         }
+    }
+
+    /// Limita valores lidos do disco às mesmas faixas aceitas pela UI
+    fn sanitized(mut self) -> Self {
+        let fix =
+            |v: f32, lo: f32, hi: f32, def: f32| if v.is_finite() { v.clamp(lo, hi) } else { def };
+        let d = Self::default();
+        self.music_volume = fix(self.music_volume, 0.0, 1.0, d.music_volume);
+        self.sfx_volume = fix(self.sfx_volume, 0.0, 1.0, d.sfx_volume);
+        self.mouse_sensitivity = fix(self.mouse_sensitivity, 0.1, 3.0, d.mouse_sensitivity);
+        self.gamepad_sensitivity = fix(self.gamepad_sensitivity, 0.1, 3.0, d.gamepad_sensitivity);
+        self.render_scale = fix(self.render_scale, 0.25, 2.0, d.render_scale);
+        self.gi_strength = fix(self.gi_strength, 0.0, 2.0, d.gi_strength);
+        self.jump_force = fix(self.jump_force, 0.4, 3.0, d.jump_force);
+        self.marble_torque = fix(self.marble_torque, 0.4, 4.0, d.marble_torque);
+        self.thruster_power = fix(self.thruster_power, 0.3, 2.5, d.thruster_power);
+        self.aa_samples = self.aa_samples.clamp(1, 4);
+        self.max_marches = self.max_marches.clamp(300, 1500);
+        self
     }
 
     pub fn save(&self) {

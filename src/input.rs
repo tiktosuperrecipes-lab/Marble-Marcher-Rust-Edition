@@ -13,6 +13,7 @@ pub struct InputState {
     pub scroll_delta: f32,
     pub left_mouse_held: bool,
     pub right_mouse_just_pressed: bool,
+    jump_latched: bool,
 
     gilrs: Option<Gilrs>,
     active_gamepad: Option<GamepadId>,
@@ -46,6 +47,7 @@ impl InputState {
             scroll_delta: 0.0,
             left_mouse_held: false,
             right_mouse_just_pressed: false,
+            jump_latched: false,
             gilrs,
             active_gamepad,
             gamepad_just_pressed: HashSet::new(),
@@ -60,6 +62,9 @@ impl InputState {
             ElementState::Pressed => {
                 if !event.repeat {
                     self.keys_just_pressed.insert(code);
+                    if code == KeyCode::Space {
+                        self.jump_latched = true;
+                    }
                 }
                 self.keys_held.insert(code);
             }
@@ -103,6 +108,9 @@ impl InputState {
             self.active_gamepad = Some(ev.id);
             if let EventType::ButtonPressed(btn, _) = ev.event {
                 self.gamepad_just_pressed.insert(btn);
+                if btn == Button::South {
+                    self.jump_latched = true;
+                }
             }
         }
     }
@@ -206,8 +214,9 @@ impl InputState {
         (look, zoom)
     }
 
+    /// Pulo pendente: persiste entre frames até um tick de física consumi-lo
     pub fn jump_pressed(&self) -> bool {
-        self.was_key_pressed(KeyCode::Space) || self.was_pad_pressed(Button::South)
+        self.jump_latched
     }
 
     pub fn jump_held(&self) -> bool {
@@ -234,12 +243,18 @@ impl InputState {
         self.left_mouse_held || self.is_pad_held(Button::South)
     }
 
-    pub fn clear_frame_deltas(&mut self) {
+    /// Limpa eventos de "pressionado neste frame" (hotkeys e UI)
+    pub fn clear_frame_events(&mut self) {
         self.keys_just_pressed.clear();
         self.gamepad_just_pressed.clear();
+        self.right_mouse_just_pressed = false;
+    }
+
+    /// Limpa o input acumulado para a física; chamar só quando algum tick o consumiu
+    pub fn clear_tick_input(&mut self) {
         self.mouse_delta = Vec2::ZERO;
         self.scroll_delta = 0.0;
-        self.right_mouse_just_pressed = false;
+        self.jump_latched = false;
     }
 }
 

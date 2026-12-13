@@ -30,9 +30,9 @@ impl Scores {
     }
 
     pub fn ghost_path(level: usize) -> PathBuf {
-        let dir = data_dir().join("ghosts");
-        let _ = fs::create_dir_all(&dir);
-        dir.join(format!("level_{level:02}.ron"))
+        data_dir()
+            .join("ghosts")
+            .join(format!("level_{level:02}.ron"))
     }
 
     pub fn load() -> Self {
@@ -87,6 +87,9 @@ impl Scores {
 
     pub fn save_ghost(replay: &GhostReplay) {
         let path = Self::ghost_path(replay.level);
+        if let Some(dir) = path.parent() {
+            let _ = fs::create_dir_all(dir);
+        }
         if let Ok(text) = ron::to_string(replay)
             && let Err(e) = fs::write(&path, text)
         {

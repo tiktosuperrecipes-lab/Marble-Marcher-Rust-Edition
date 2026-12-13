@@ -28,9 +28,14 @@ ron = "0.12"
 log = "0.4"
 env_logger = "0.11"
 
+[dev-dependencies]
+# Valida os shaders WGSL nos testes (mesma versão usada internamente pelo wgpu)
+naga = { version = "30.0", features = ["wgsl-in"] }
+
 # No Windows, habilita também DX12 além de Vulkan e OpenGL
 [target.'cfg(windows)'.dependencies]
 wgpu = { version = "30.0", default-features = false, features = ["std", "wgsl", "vulkan", "dx12", "gles"] }
+windows-sys = { version = "0.61", features = ["Win32_Foundation", "Win32_UI_WindowsAndMessaging"] }
 
 [profile.dev]
 opt-level = 1
